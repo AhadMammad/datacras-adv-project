@@ -1,18 +1,23 @@
 # uv workspace root (virtual). Members live under packages/.
 #   advgen: generates the OLTP source-system models from the Advertising MVM
 #   advsim: simulates realistic data into the six source databases
+#   advetl: extracts the source databases into the lake (Parquet on HDFS, Hive metastore)
 
 [tool.uv.workspace]
 members = ["packages/*"]
 
 [dependency-groups]
-dev = ["pytest>=8.0", "advgen", "advsim"]
+dev = ["pytest>=8.0", "advgen", "advsim", "advetl"]
 
 [tool.uv.sources]
 advgen = { workspace = true }
 advsim = { workspace = true }
+advetl = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "packages/advsim/tests"]
-markers = ["pg: needs the six PostgreSQL instances and TRUNCATES them; run with `pytest -m pg`"]
-addopts = "-m 'not pg'"
+testpaths = ["tests", "packages/advsim/tests", "packages/advetl/tests"]
+markers = [
+    "pg: needs the six PostgreSQL instances (some tests TRUNCATE them); run with `pytest -m pg`",
+    "lake: needs the lake stack (make lake-up) and source data; run with `pytest -m lake`",
+]
+addopts = "-m 'not pg and not lake'"

@@ -13,6 +13,37 @@ x-pg: &pg
     timeout: 3s
     retries: 30
 
+# Connection strings of the six sources on the compose network (advsim, advetl).
+x-source-urls: &source-urls
+  CRM_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-crm:5432/crm_db
+  ERP_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-erp:5432/erp_db
+  MEDIA_OPS_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-media-ops:5432/media_ops_db
+  WORK_MGMT_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-work-mgmt:5432/work_mgmt_db
+  ADSERVER_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-adserver:5432/adserver_db
+  CDP_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-cdp:5432/cdp_db
+x-source-dbs: &source-dbs
+  pg-crm: {condition: service_healthy}
+  pg-erp: {condition: service_healthy}
+  pg-media-ops: {condition: service_healthy}
+  pg-work-mgmt: {condition: service_healthy}
+  pg-adserver: {condition: service_healthy}
+  pg-cdp: {condition: service_healthy}
+
+# Lake (opt-in profile "lake", make lake-up): HDFS + Hive 4 metastore/HiveServer2 + pg-lake.
+x-hadoop: &hadoop
+  profiles: [lake]
+  build:
+    context: config/lake/hadoop
+  image: adv-hadoop:3.4.3
+  platform: linux/amd64   # apache/hadoop has no arm64 image; runs under emulation on Apple silicon
+  env_file: [config/lake/hadoop/hadoop.env]
+x-hive: &hive
+  profiles: [lake]
+  build:
+    context: config/lake/hive
+  image: adv-hive:4.0.1
+  volumes: ["./config/lake/hive/conf:/hive-conf:ro"]
+
 services:
   pg-crm:
     <<: *pg
@@ -51,20 +82,175 @@ services:
     init: true
     restart: on-failure:3
     command: serve ${ADVSIM_ARGS:-}
+    environment: *source-urls
+    depends_on: *source-dbs
+
+  pg-lake:
+    profiles: [lake]
+    image: postgres:18
     environment:
-      CRM_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-crm:5432/crm_db
-      ERP_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-erp:5432/erp_db
-      MEDIA_OPS_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-media-ops:5432/media_ops_db
-      WORK_MGMT_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-work-mgmt:5432/work_mgmt_db
-      ADSERVER_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-adserver:5432/adserver_db
-      CDP_DB_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-cdp:5432/cdp_db
+      POSTGRES_PASSWORD: ${PGPASSWORD:-postgres}
+      HIVE_DB_PASSWORD: ${HIVE_DB_PASSWORD:-hive}
+    ports: ["5439:5432"]
+    volumes:
+      - pg-lake:/var/lib/postgresql
+      - ./config/lake/pg-lake/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    mem_limit: 512m
+
+  namenode:
+    <<: *hadoop
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    environment:
+      ENSURE_NAMENODE_DIR: /data/name   # formatted only while this does not exist yet
+      ENSURE_NAMENODE_CLUSTERID: advlake
+      HDFS_NAMENODE_OPTS: -Xmx512m
+    ports: ["9870:9870"]                # web UI + WebHDFS
+    volumes: [lake-nn:/data]
+    healthcheck:                        # writable = out of safe mode (needs a live datanode)
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9870/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo' | grep -q '\"Safemode\" : \"\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+    mem_limit: 1g
+    cpus: 1.0
+
+  datanode:
+    <<: *hadoop
+    hostname: datanode                  # WebHDFS redirects name this host
+    command: ["hdfs", "datanode"]
+    environment:
+      WAITFOR: namenode:8020
+      HDFS_DATANODE_OPTS: -Xmx512m
+    ports: ["9864:9864"]                # WebHDFS data transfer for host-side clients
+    volumes: [lake-dn:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9864/jmx?qry=Hadoop:service=DataNode,name=DataNodeInfo' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+    mem_limit: 1g
+    cpus: 1.0
+
+  hive-metastore:
+    <<: *hive
+    hostname: hive-metastore
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres               # schematool -initOrUpgradeSchema on every start (idempotent)
+      HIVE_CUSTOM_CONF_DIR: /hive-conf
+      SERVICE_OPTS: >-
+        -Xmx768m
+        -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+        -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://pg-lake:5432/metastore
+        -Djavax.jdo.option.ConnectionUserName=hive
+        -Djavax.jdo.option.ConnectionPassword=${HIVE_DB_PASSWORD:-hive}
     depends_on:
-      pg-crm: {condition: service_healthy}
-      pg-erp: {condition: service_healthy}
-      pg-media-ops: {condition: service_healthy}
-      pg-work-mgmt: {condition: service_healthy}
-      pg-adserver: {condition: service_healthy}
-      pg-cdp: {condition: service_healthy}
+      pg-lake: {condition: service_healthy}
+      namenode: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/9083'"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 60s
+    mem_limit: 1g
+
+  hiveserver2:
+    <<: *hive
+    hostname: hiveserver2
+    environment:
+      SERVICE_NAME: hiveserver2
+      IS_RESUME: "true"                 # no schematool: it would target an embedded Derby
+      HIVE_CUSTOM_CONF_DIR: /hive-conf
+      SERVICE_OPTS: -Xmx1536m -Dhive.metastore.uris=thrift://hive-metastore:9083
+    ports: ["10000:10000", "10002:10002"]   # thrift (beeline, impyla) + web UI
+    depends_on:
+      hive-metastore: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/10000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 120s
+    mem_limit: 2g
+
+  # Extractor: one-shot commands (make etl-*), e.g. docker compose --profile lake run --rm advetl extract.
+  advetl:
+    profiles: [lake]
+    build:
+      context: .
+      dockerfile: packages/advetl/Dockerfile
+    image: advetl:local
+    init: true
+    command: ["--help"]
+    environment:
+      <<: *source-urls
+      ADVETL_CONTROL_URL: postgresql://postgres:${PGPASSWORD:-postgres}@pg-lake:5432/etl_control
+      ADVETL_WEBHDFS_URL: http://namenode:9870
+      ADVETL_WEBHDFS_DATA_PROXY: ""     # datanode is resolvable on the compose network
+      ADVETL_HIVE_HOST: hiveserver2
+      ADVETL_SPOOL_DIR: /tmp/advetl
+    depends_on:
+      <<: *source-dbs
+      pg-lake: {condition: service_healthy}
+      namenode: {condition: service_healthy}
+      datanode: {condition: service_healthy}
+      hiveserver2: {condition: service_healthy}
+    mem_limit: 2560m
+
+  # Hue (make hue-up, http://localhost:8888): Hive SQL editor and table browser, HDFS file browser.
+  # Not part of `make lake-up` (it is heavy under amd64 emulation). Config: config/lake/hue/.
+  hue-db-init:
+    profiles: [lake]
+    image: postgres:18
+    environment:
+      PGPASSWORD: ${PGPASSWORD:-postgres}
+      HUE_DB_PASSWORD: hue
+    entrypoint: ["/bin/sh", "/init-db.sh"]
+    volumes: ["./config/lake/hue/init-db.sh:/init-db.sh:ro"]
+    depends_on:
+      pg-lake: {condition: service_healthy}
+
+  hue:
+    profiles: [lake]
+    build:
+      context: config/lake/hue
+    image: adv-hue:20261127
+    platform: linux/amd64   # gethue/hue has no arm64 image; runs under emulation on Apple silicon
+    hostname: hue
+    environment:
+      DJANGO_SUPERUSER_USERNAME: ${HUE_ADMIN_USER:-admin}
+      DJANGO_SUPERUSER_PASSWORD: ${HUE_ADMIN_PASSWORD:-admin}
+      DJANGO_SUPERUSER_EMAIL: admin@localhost
+    # The image's startup.sh (migrate, then supervisor) plus a one-time admin user.
+    command:
+      - bash
+      - -c
+      - >-
+        ./build/env/bin/hue migrate &&
+        (./build/env/bin/hue createsuperuser --noinput 2>/dev/null && echo "created Hue admin user" || echo "Hue admin user already exists") &&
+        exec ./build/env/bin/supervisor
+    volumes: ["./config/lake/hue/z-hue-overrides.ini:/usr/share/hue/desktop/conf/z-hue-overrides.ini:ro"]
+    ports: ["8888:8888"]
+    depends_on:
+      hue-db-init: {condition: service_completed_successfully}
+      hiveserver2: {condition: service_healthy}
+      namenode: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8888/hue/accounts/login/"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 180s
+    mem_limit: 1536m
 
 volumes:
   pg-crm:
@@ -73,3 +259,9 @@ volumes:
   pg-work-mgmt:
   pg-adserver:
   pg-cdp:
+  pg-lake:
+    labels: {adv.lake: "true"}
+  lake-nn:
+    labels: {adv.lake: "true"}
+  lake-dn:
+    labels: {adv.lake: "true"}

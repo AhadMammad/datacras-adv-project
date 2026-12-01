@@ -2,7 +2,7 @@
 
   advsim backfill --profile small [--start 2026-01-01] [--end now] [--seed 42] [--reset] [--workers N]
   advsim run      --profile small [--speed 1] [--duration 2h]
-  advsim serve    --profile small [--speed 1]     (container: backfill if a database is empty, then run)
+  advsim serve    --profile small [--speed 1] [--duration 2m]  (container: backfill if a database is empty, then run)
   advsim reset    [--db crm_db ...]
   advsim validate [--orphan-tolerance 0.0]
   advsim stats
@@ -108,7 +108,7 @@ def cmd_serve(a) -> None:
                                         workers=a.workers, dq=a.dq, dry_run=False))
     else:
         print("databases hold data: skipping backfill", flush=True)
-    cmd_run(argparse.Namespace(profile=a.profile, speed=a.speed, duration=None, seed=a.seed, dq=a.dq))
+    cmd_run(argparse.Namespace(profile=a.profile, speed=a.speed, duration=a.duration, seed=a.seed, dq=a.dq))
 
 
 def cmd_reset(a) -> None:
@@ -177,6 +177,7 @@ def main() -> None:
     sv.add_argument("--seed", type=int)
     sv.add_argument("--workers", type=int, default=1, help="parallel processes for the backfill's event loading")
     sv.add_argument("--dq", action="append", metavar="KEY=VALUE")
+    sv.add_argument("--duration", help="stop streaming after e.g. 2m, 1h (default: run until stopped)")
     sv.set_defaults(func=cmd_serve)
 
     x = sub.add_parser("reset", help="truncate source tables (ref code sets are kept)")

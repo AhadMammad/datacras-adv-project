@@ -167,6 +167,64 @@ same advertiser, brand and campaign. Hand-written scenarios in `src/advsim/scena
 values that carry business meaning (keys, names, money, dates, statuses). `uv run pytest -m pg`
 runs the end-to-end test against the databases; it **truncates** them.
 
+## Extracting into the lake
+
+`advetl` is the first step of the ETL: it copies the six source databases into a lake as Parquet files on
+HDFS, registered as Hive external tables. The lake runs in Docker (compose profile `lake`): an HDFS namenode
+and datanode, a Hive 4.0.1 metastore and HiveServer2, and `pg-lake` (port 5439), which holds the metastore
+database and `etl_control`, the ETL's state. The design and the decisions behind it are in
+[plans/advetl-extract.md](plans/advetl-extract.md).
+
+```bash
+make lake-up                 # HDFS + Hive + pg-lake (first start ~1 min; Apple silicon: enable Rosetta in Docker Desktop)
+make etl-check               # sources (and model drift), control DB, HDFS, HiveServer2
+make etl-init                # control schema, lake directories, 6 Hive databases with 208 tables (idempotent)
+make etl-extract             # first run: everything in full; later runs: changed rows only
+make etl-status              # recent runs, per-table mode, rows, watermark and lag
+make beeline Q='SELECT count(*) FROM raw_crm_db.client__advertiser'
+```
+
+Add `DOCKER=1` to run the `etl-*` targets in the advetl container; without it they run on the host and reach
+the lake through its published ports. `make etl-extract DB=crm_db TABLE=client.advertiser FULL=1` narrows a run
+or forces a full reload; `make etl-plan` shows what a run would do.
+
+**Hue.** `make hue-up` (after `make lake-up`) starts [Hue](https://gethue.com) on http://localhost:8888 (login `admin` / `admin`,
+or `HUE_ADMIN_USER` / `HUE_ADMIN_PASSWORD`): a Hive SQL editor and table browser on HiveServer2, and an HDFS
+file browser on WebHDFS for the Parquet files under `/warehouse`. Hue keeps its users and saved queries in a
+`hue` database in pg-lake. It isn't started by `make lake-up`, because it runs under amd64 emulation on Apple
+silicon and needs about 1.5 GB; `make hue-down` stops it. Its configuration is in
+[config/lake/hue/](config/lake/hue/).
+
+**Everything at once.** `make pipeline` runs the whole chain in containers. It starts the six sources and the
+lake, deploys the source DDL only if a database is missing (existing data is kept), backfills `PROFILE` if a
+database is empty, streams live activity for `DURATION` (default `2m`) at `SPEED`, then initializes and runs
+the extract for every source table and prints the status. Run again, it keeps the data, so the extract is
+incremental. Example: `make pipeline PROFILE=tiny SPEED=60 DURATION=5m`.
+
+**Layout.** One Hive database per source (`raw_crm_db`, ...), one table per source table named
+`<schema>__<table>` (`raw_crm_db.client__advertiser`, `raw_crm_db.ref__industry`), partitioned by
+`load_date` and `load_id`:
+`/warehouse/raw/<db>/<schema>__<table>/load_date=YYYY-MM-DD/load_id=<run>/part-NNNNN.parquet`. Each row also
+carries `_load_id`, `_extracted_at` (source snapshot time) and `_source_updated_at`. Types: uuid and text become
+STRING, numeric(p,s) DECIMAL(p,s), timestamptz a UTC TIMESTAMP. The primary key is in `TBLPROPERTIES`
+(`advetl.primary_key`).
+
+**Loads.** Each run reads every database from one consistent snapshot. A table's first load is full; later
+loads read `updated_at > watermark - lookback (10 min)` up to the snapshot time, so raw tables can hold the
+same row more than once: deduplicate downstream on the primary key, latest `_source_updated_at`. `ref.*` tables
+are reloaded in full on every run. Deletes are not captured (the `<db>_cdc` publications are there for a later
+CDC step). A TRUNCATE or redeploy of a source table is detected and forces a full load. A backfill with
+`RESET=0` is not: it writes historical `updated_at` values, so follow it with `make etl-extract FULL=1`.
+
+**Failures.** A partition is registered only once its files are complete, and the watermark moves only when
+the load is committed. A crashed run is finished or undone by the next one (`ADVETL_FAIL_AT` injects crashes
+in tests). One extract runs at a time. `make test-lake` runs the end-to-end tests against the live stack in
+separate `test_raw_*` databases.
+
+Settings are in [config/advetl/advetl.yaml](config/advetl/advetl.yaml); every key can be overridden with
+`ADVETL_<KEY>` in the environment or `.env`. `make lake-destroy` deletes the lake's data and state but not
+the sources.
+
 ## Changing the model
 
 Everything under `models/`, `dictionary/` and `mapping/` (apart from the conceptual model and
@@ -190,9 +248,12 @@ and the `emit_*.py` modules write the artifacts. The source MVM is pinned in [so
 ```
 packages/advgen/     model generator (MVM + overrides -> DDL, docs, dictionary, mapping)
 packages/advsim/     data simulator (backfill + continuous), uses advgen's model
+packages/advetl/     ETL step 1: sources -> Parquet on HDFS, registered in Hive
 config/advsim/       simulator profiles, lifecycles, column rules, data-quality noise
+config/advetl/       ETL defaults; config/lake/: HDFS, Hive and pg-lake configuration
 overrides/           model generator inputs
 models/ dictionary/ mapping/   generated model artifacts
 source/mvm/          pinned Databricks Advertising MVM
 scripts/verify.sh    deploy + verify all six databases
+plans/               design plans, with notes on how the implementation differs
 ```

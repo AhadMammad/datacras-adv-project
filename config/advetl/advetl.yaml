@@ -1,0 +1,29 @@
+# advetl defaults. Each key can be overridden by the environment variable ADVETL_<KEY>
+# (also read from .env), and some by CLI options. Defaults target a run on the host against
+# `make lake-up`; the advetl container overrides the hostnames (docker-compose.yml).
+
+control_url: postgresql://postgres:postgres@localhost:5439/etl_control
+control_schema: etl
+
+webhdfs_url: http://localhost:9870        # namenode HTTP (WebHDFS)
+hdfs_uri: hdfs://namenode:8020            # how Hive addresses the files (stored in the metastore)
+hdfs_user: hive
+# Datanode redirects name the compose host "datanode"; rewrite them for host-side runs.
+# Comma-separated FROM=TO pairs; empty inside the compose network.
+webhdfs_data_proxy: http://datanode:9864=http://localhost:9864
+
+hive_host: localhost
+hive_port: 10000
+hive_auth: PLAIN                          # PLAIN (HiveServer2 authentication NONE) or NOSASL
+hive_user: hive
+hive_db_prefix: raw_
+
+lake_root: /warehouse/raw                 # <root>/<db>/<schema>__<table>/load_date=…/load_id=…
+spool_dir: /tmp/advetl                    # local Parquet files before upload
+
+lookback: 10m                             # incremental reads start at watermark - lookback
+workers: 4                                # parallel table extracts
+csv_block_bytes: 16777216                 # COPY CSV parse block (16 MiB)
+row_group_rows: 500000
+file_target_bytes: 134217728              # start a new Parquet file after ~128 MiB
+compression: snappy
