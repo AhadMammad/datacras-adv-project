@@ -3,6 +3,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+# Columns of every ref.<code_set> lookup table: (name, pg_type, nullable, default, description).
+REF_TABLE_COLUMNS: list[tuple[str, str, bool, str | None, str]] = [
+    ("code", "text", False, None, "Code value (primary key)."),
+    ("label", "text", False, None, "Display label."),
+    ("description", "text", True, None, "Optional longer description."),
+    ("sort_order", "integer", False, "0", "Display order."),
+    ("is_active", "boolean", False, "true", "False hides the code from new data entry."),
+    ("created_at", "timestamptz", False, "now()", "Audit."),
+    ("created_by", "text", False, "audit.current_actor()", "Audit."),
+    ("updated_at", "timestamptz", False, "now()", "Audit."),
+    ("updated_by", "text", False, "audit.current_actor()", "Audit."),
+]
+
 
 @dataclass
 class Ref:
@@ -128,6 +141,18 @@ class System:
             if t.schema not in seen:
                 seen.append(t.schema)
         return seen
+
+    def ref_tables(self) -> list[Table]:
+        """The ref.* code-set tables as Table objects (kept out of `tables`, which holds MVM tables)."""
+        out = []
+        for cs in self.code_sets.values():
+            used = ", ".join(f"{k}.{c}" for k, c in cs.usages)
+            cols = [Column(n, ty, d, nullable, default, is_pk=n == "code", origin="code_set",
+                           is_audit=n.startswith(("created_", "updated_")))
+                    for n, ty, nullable, default, d in REF_TABLE_COLUMNS]
+            out.append(Table(self.key, "ref", cs.name, "", "reference_data",
+                             f"Code set {cs.name}. Used by: {used}.", cols, origin="code_set"))
+        return out
 
     def subdomains(self) -> list[tuple[str, str]]:
         seen: list[tuple[str, str]] = []

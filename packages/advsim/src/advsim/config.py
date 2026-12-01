@@ -2,17 +2,15 @@
 from __future__ import annotations
 
 import copy
-import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
 from advgen.build import ROOT
+from advgen.env import MANIFEST, database_urls, read_dotenv  # noqa: F401 - re-exported
 
 CONFIG = ROOT / "config" / "advsim"
-MANIFEST = ROOT / "models" / "physical" / "manifest.json"
 
 
 def load_yaml(path: Path) -> dict:
@@ -60,28 +58,3 @@ def load_settings(profile: str, dq_overrides: dict | None = None) -> Settings:
         dq = Cfg(deep_merge(dq, dq_overrides))
     return Settings(profile, prof, load_yaml(CONFIG / "lifecycles.yaml"), dq,
                     load_yaml(CONFIG / "column_rules.yaml"), database_urls())
-
-
-def read_dotenv() -> dict[str, str]:
-    env = {}
-    path = ROOT / ".env"
-    if path.exists():
-        for line in path.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
-
-
-def database_urls() -> dict[str, str]:
-    """<DB>_URL from the environment or .env, else the docker-compose default for the instance port."""
-    dotenv = read_dotenv()
-    password = os.environ.get("PGPASSWORD") or dotenv.get("PGPASSWORD", "postgres")
-    systems = json.loads(MANIFEST.read_text())["systems"]
-    urls = {}
-    for db, meta in systems.items():
-        key = f"{db.upper()}_URL"
-        urls[db] = (os.environ.get(key) or dotenv.get(key)
-                    or f"postgresql://postgres:{password}@localhost:{meta['port']}/{db}")
-    return urls

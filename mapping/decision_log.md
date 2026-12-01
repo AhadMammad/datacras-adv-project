@@ -20,6 +20,7 @@ Do not edit `decision_log.md` directly; edit `decision_log.header.md` or the fil
 | D9 | Primary keys | `uuid DEFAULT uuidv7()` | Every MVM `BIGINT` key and reference becomes `uuid`; ids are globally unique across the six systems, which makes soft references safe to resolve downstream. |
 | D10 | Strictness | Strict | NOT NULL is inferred (see below), `value_regex` → CHECK, ranges on amounts and percentages, `end >= start` on date pairs, unique business keys. |
 | D11 | Audit | `created_at`, `created_by`, `updated_at`, `updated_by` maintained by a shared trigger | MVM audit columns are renamed onto the standard set; tables lacking them get them added. |
+| D12 | Change indexes | Every MVM table gets an index on `updated_at`: B-tree, or BRIN on the six partitioned event tables | Incremental extracts (`advetl`, `updated_at > watermark`) read only changed rows instead of scanning whole tables. `ref.*` tables are always extracted in full and get none. |
 
 ## Design rules
 
